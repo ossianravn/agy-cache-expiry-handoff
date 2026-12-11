@@ -1,0 +1,9 @@
+{
+  "display_name": "Cache Expiry Monitor",
+  "description": "Monitors prompt cache idle timers in the background, sends OS alerts, and triggers /handoff via agentapi before expiry.",
+  "command": "node",
+  "args": [
+    "../../dist/sidecar.mjs"
+  ],
+  "restart_policy": "always"
+}

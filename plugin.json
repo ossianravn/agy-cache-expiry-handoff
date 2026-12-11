@@ -1,0 +1,27 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "cache-expiry-handoff",
+  "displayName": "Cache Expiry Handoff",
+  "version": "0.1.0",
+  "description": "Track prompt cache warmth and hit rates in a side panel, alert before expiry, guard cold sends, and write HANDOFF.md for fresh sessions.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open the Cache Expiry panel for this conversation",
+    "Check my current prompt cache hit rate and idle status",
+    "Write a HANDOFF.md snapshot so a fresh session can continue"
+  ],
+  "author": {
+    "name": "Ossian Ravn",
+    "url": "https://github.com/ossianravn"
+  },
+  "homepage": "https://github.com/ossianravn/agy-cache-expiry-handoff",
+  "repository": "https://github.com/ossianravn/agy-cache-expiry-handoff",
+  "license": "MIT",
+  "keywords": [
+    "cache",
+    "prompt-cache",
+    "handoff",
+    "tokens",
+    "productivity"
+  ]
+}

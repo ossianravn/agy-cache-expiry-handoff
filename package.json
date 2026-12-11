@@ -1,0 +1,21 @@
+{
+  "name": "agy-cache-expiry-handoff",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Antigravity plugin that tracks prompt cache warmth, alerts before expiry, guards cold sends, and runs handoff notes.",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test dist-test/*.test.mjs",
+    "check": "npm run typecheck && npm run build && npm test && agy plugin validate --strict ."
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/ext-apps": "^2.0.4",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@types/node": "^22.0.0",
+    "esbuild": "^0.28.2",
+    "typescript": "^5.8.2",
+    "zod": "^4.2.0"
+  }
+}
