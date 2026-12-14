@@ -73,6 +73,8 @@ export type SessionRun = {
   handoffTriggeredFor: number
   /** True while a triggered handoff turn is still running. */
   handoffPending: boolean
+  /** Epoch ms when the current/last handoff was requested (sidecar or UI panel). */
+  handoffRequestedAt: number
   /** Epoch ms until which the PreInvocation cold-send guard lets a send pass. */
   coldConfirmUntil: number
   /** Pending one-shot user-only inline notice to show on next PreInvocation. */

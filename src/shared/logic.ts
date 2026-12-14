@@ -64,6 +64,7 @@ export const IDLE_RUN: SessionRun = {
   expiredFor: 0,
   handoffTriggeredFor: 0,
   handoffPending: false,
+  handoffRequestedAt: 0,
   coldConfirmUntil: 0,
   pendingInlineNotice: '',
   phase: 'idle',
@@ -85,6 +86,16 @@ export function classifyModel(model: string): ModelFamily {
   if (/(claude|sonnet|opus|haiku)/i.test(m)) return 'claude'
   if (/gemini/i.test(m)) return 'gemini'
   return 'other'
+}
+
+export function isHandoffCommand(text: string, skill: string): boolean {
+  const cleanSkill = skill.trim().replace(/^\/+/, '').toLowerCase()
+  if (!cleanSkill) return false
+  const trimmed = text.trim().toLowerCase()
+  const prefix = `/${cleanSkill}`
+  if (!trimmed.startsWith(prefix)) return false
+  const next = trimmed[prefix.length]
+  return next === undefined || /\s/.test(next)
 }
 
 export function normalizeSettings(raw: unknown): CacheSettings {
@@ -197,7 +208,9 @@ export function buildSnapshotFromSteps(steps: readonly StepObservation[]): Cache
     }
     if (isColdMiss) {
       evictions += 1
-      if (minMissGapMs === 0 || gap < minMissGapMs) {
+      // Only treat misses after a genuine idle gap (>= 2 min) as TTL/idle evictions;
+      // shorter mid-turn gaps are transient replica/routing misses.
+      if (gap >= 2 * MIN && (minMissGapMs === 0 || gap < minMissGapMs)) {
         minMissGapMs = gap
       }
     }
@@ -234,12 +247,13 @@ export function buildSnapshotFromSteps(steps: readonly StepObservation[]): Cache
       autoTtlSource = def.source
     }
   } else if (family === 'gemini') {
-    if (minMissGapMs > 0 && minMissGapMs < TTL_1H) {
-      // Snap advisory window slightly below shortest observed eviction, floored at 5m.
+    if (minMissGapMs > 0 && minMissGapMs < TTL_15M) {
+      // Snap advisory window to shortest observed idle eviction (< 15m), floored at 5m.
       autoTtlMs = Math.max(TTL_5M, Math.round(minMissGapMs / MIN) * MIN)
       autoTtlSource = `implicit cache (evicted after ${fmtSpan(minMissGapMs)})`
     } else if (maxHitGapMs > TTL_15M) {
-      autoTtlMs = Math.min(TTL_1H, Math.round(maxHitGapMs / MIN) * MIN)
+      const cap = minMissGapMs > TTL_15M ? Math.min(TTL_1H, minMissGapMs) : TTL_1H
+      autoTtlMs = Math.min(cap, Math.round(maxHitGapMs / MIN) * MIN)
       autoTtlSource = `implicit cache (hit after ${fmtSpan(maxHitGapMs)})`
     } else {
       const def = defaultAutoTtl('gemini')
@@ -278,7 +292,8 @@ export type Decision =
  * Runs periodically in the background monitor / sidecar.
  */
 export function decide(now: number, s: CacheSettings, snap: CacheSnapshot, run: SessionRun): Decision {
-  if (snap.lastAt <= 0 || run.paused || run.isWorking) return { kind: 'none' }
+  if (snap.lastAt <= 0 || run.paused || run.isWorking || run.handoffPending) return { kind: 'none' }
+  if (run.phase === 'handed-off') return { kind: 'none' }
 
   const ttl = ttlMs(s, snap)
   const left = snap.lastAt + ttl - now
@@ -313,7 +328,7 @@ export function shouldGuardColdSend(
   run: SessionRun,
   userInput: string,
 ): boolean {
-  if (!s.guard || run.paused) return false
+  if (!s.guard || run.paused || run.handoffPending) return false
   if (snap.lastAt <= 0) return false
   if (now < run.coldConfirmUntil) return false
 

@@ -4,8 +4,8 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
-import { DEFAULT_SETTINGS, EMPTY_SNAP, IDLE_RUN, normalizeSettings, toLiveRecord } from './logic.js'
-import { discoverRecentTranscripts, parseTranscriptFile } from './transcript.js'
+import { DEFAULT_SETTINGS, EMPTY_SNAP, IDLE_RUN, isHandoffCommand, normalizeSettings, toLiveRecord } from './logic.js'
+import { discoverRecentTranscripts, parseTranscriptFile, type ParsedTranscript } from './transcript.js'
 import type { PluginStateFile, SessionRecord } from './types.js'
 
 const MAX_SESSIONS = 30
@@ -141,22 +141,33 @@ export function updateState(
   return state
 }
 
+export type TranscriptSyncResult = {
+  changed: boolean
+  parsed?: ParsedTranscript
+}
+
 /**
- * Refreshes a single SessionRecord from its transcript file if the file changed.
+ * Refreshes a single SessionRecord from its transcript file if the file changed,
+ * returning parsed trigger metadata so hooks can distinguish user vs handoff turns.
  */
-export function syncSessionTranscript(rec: SessionRecord, force = false): boolean {
-  if (!rec.transcriptPath) return false
+export function syncSessionTranscriptDetailed(
+  rec: SessionRecord,
+  force = false,
+  skill = DEFAULT_SETTINGS.skill,
+  now = Date.now(),
+): TranscriptSyncResult {
+  if (!rec.transcriptPath) return { changed: false }
   let stat: fs.Stats
   try {
     stat = fs.statSync(rec.transcriptPath)
   } catch {
-    return false
+    return { changed: false }
   }
   if (!force && stat.mtimeMs === rec.transcriptMtimeMs && stat.size === rec.transcriptSize) {
-    return false
+    return { changed: false }
   }
   const parsed = parseTranscriptFile(rec.transcriptPath)
-  if (!parsed) return false
+  if (!parsed) return { changed: false }
 
   const prevLastAt = rec.snap.lastAt
   rec.snap = parsed.snap
@@ -165,19 +176,56 @@ export function syncSessionTranscript(rec: SessionRecord, force = false): boolea
   rec.transcriptSize = parsed.size
   rec.updatedAt = Math.max(rec.updatedAt, parsed.mtimeMs)
 
-  // If a newer reply arrived (even without hooks firing), mark the session armed for the new stretch.
+  const latestTurnIsHandoff = isHandoffCommand(parsed.lastTriggerText, skill)
+  const hasNewUserTurn =
+    parsed.lastTriggerKind === 'user' &&
+    !latestTurnIsHandoff &&
+    parsed.lastUserAt > 0 &&
+    parsed.lastUserAt > rec.run.activeSince
+
+  // If a newer reply arrived (even without hooks firing), arm only for real non-handoff work.
   if (parsed.snap.lastAt > prevLastAt && parsed.snap.lastAt > 0) {
-    if (parsed.lastUserAt > rec.run.activeSince) {
-      rec.run.activeSince = parsed.lastUserAt
-    }
-    if (Date.now() - parsed.snap.lastAt < 2 * 60 * 60 * 1000) {
-      rec.run.armed = true
-    }
-    if (rec.run.phase === 'expired' || rec.run.phase === 'notified') {
-      rec.run.phase = 'idle'
+    if (latestTurnIsHandoff) {
+      rec.run.armed = false
+      rec.run.handoffTriggeredFor = Math.max(rec.run.handoffTriggeredFor, parsed.snap.lastAt)
+      if (!rec.run.isWorking) {
+        rec.run.phase = 'handed-off'
+      }
+    } else if (rec.run.handoffPending) {
+      rec.run.armed = false
+    } else if (rec.run.phase === 'handed-off') {
+      if (hasNewUserTurn) {
+        rec.run.activeSince = parsed.lastUserAt
+        if (now - parsed.snap.lastAt < 2 * 60 * 60 * 1000) {
+          rec.run.armed = true
+        }
+        rec.run.phase = 'idle'
+      }
+    } else {
+      if (parsed.lastUserAt > rec.run.activeSince) {
+        rec.run.activeSince = parsed.lastUserAt
+      }
+      if (now - parsed.snap.lastAt < 2 * 60 * 60 * 1000) {
+        rec.run.armed = true
+      }
+      if (rec.run.phase === 'expired' || rec.run.phase === 'notified') {
+        rec.run.phase = 'idle'
+      }
     }
   }
-  return true
+  return { changed: true, parsed }
+}
+
+/**
+ * Refreshes a single SessionRecord from its transcript file if the file changed.
+ */
+export function syncSessionTranscript(
+  rec: SessionRecord,
+  force = false,
+  skill = DEFAULT_SETTINGS.skill,
+  now = Date.now(),
+): boolean {
+  return syncSessionTranscriptDetailed(rec, force, skill, now).changed
 }
 
 /**
@@ -185,6 +233,7 @@ export function syncSessionTranscript(rec: SessionRecord, force = false): boolea
  */
 export function syncAllTranscripts(state: PluginStateFile, now = Date.now()): boolean {
   let changed = false
+  const skill = state.settings.skill
   const discovered = discoverRecentTranscripts(48 * 60 * 60 * 1000, MAX_SESSIONS, now)
 
   for (const item of discovered) {
@@ -197,14 +246,14 @@ export function syncAllTranscripts(state: PluginStateFile, now = Date.now()): bo
       rec.transcriptPath = item.transcriptPath
       changed = true
     }
-    if (syncSessionTranscript(rec)) {
+    if (syncSessionTranscript(rec, false, skill, now)) {
       changed = true
     }
   }
 
   // Also refresh any tracked sessions whose transcript paths might lie outside default brain dirs.
   for (const rec of Object.values(state.sessions)) {
-    if (syncSessionTranscript(rec)) {
+    if (syncSessionTranscript(rec, false, skill, now)) {
       changed = true
     }
   }

@@ -8,6 +8,8 @@ import {
   fmtAgo,
   fmtTokens,
   fmtTtl,
+  isHandoffCommand,
+  MIN,
   prefixTokens,
   pushLog,
   remainingMs,
@@ -20,6 +22,7 @@ import {
   readState,
   resolveDataDir,
   syncSessionTranscript,
+  syncSessionTranscriptDetailed,
   writeState,
 } from '../shared/store.js'
 import type { SessionRecord } from '../shared/types.js'
@@ -87,7 +90,7 @@ export function processHookInput(input: HookInput, now = Date.now(), dataDir = r
   state.lastActiveId = rec.conversationId
 
   if (event === 'SessionStart') {
-    syncSessionTranscript(rec, true)
+    syncSessionTranscript(rec, true, state.settings.skill, now)
     writeState(state, dataDir)
     return {}
   }
@@ -96,10 +99,27 @@ export function processHookInput(input: HookInput, now = Date.now(), dataDir = r
     const invNum = typeof input.invocationNum === 'number' ? input.invocationNum : 0
 
     if (invNum === 0) {
-      syncSessionTranscript(rec)
+      const sync = syncSessionTranscriptDetailed(rec, false, state.settings.skill, now)
       const userInput = input.lastUserInput ?? ''
 
-      if (shouldGuardColdSend(now, state.settings, rec.snap, rec.run, userInput)) {
+      const isManualHandoff = isHandoffCommand(userInput, state.settings.skill)
+      const hasFreshNonHandoffUserRow =
+        !isManualHandoff &&
+        sync.parsed?.lastTriggerKind === 'user' &&
+        rec.run.handoffRequestedAt > 0 &&
+        sync.parsed.lastUserAt >= rec.run.handoffRequestedAt - 1_000
+      const isPendingHandoff =
+        rec.run.handoffPending &&
+        !hasFreshNonHandoffUserRow &&
+        (rec.run.handoffRequestedAt === 0 || now - rec.run.handoffRequestedAt < 2 * MIN)
+      const isHandoffTurn = isPendingHandoff || isManualHandoff
+
+      if (rec.run.handoffPending && !isPendingHandoff) {
+        rec.run.handoffPending = false
+        rec.run.handoffRequestedAt = 0
+      }
+
+      if (!isHandoffTurn && shouldGuardColdSend(now, state.settings, rec.snap, rec.run, userInput)) {
         const ttl = ttlMs(state.settings, rec.snap)
         const expiredBy = Math.max(0, -remainingMs(now, state.settings, rec.snap))
         const tokens = prefixTokens(rec.snap)
@@ -130,17 +150,23 @@ export function processHookInput(input: HookInput, now = Date.now(), dataDir = r
         }
       }
 
+      if (isHandoffTurn) {
+        // Handoff turn start: mark working, but keep session disarmed so it never self-loops.
+        rec.run.isWorking = true
+        rec.run.armed = false
+        rec.run.handoffPending = true
+        rec.run.coldConfirmUntil = 0
+        rec.run.phase = 'handed-off'
+        writeState(state, dataDir)
+        return {}
+      }
+
       // Normal turn start: mark working and arm for the next idle stretch.
       rec.run.isWorking = true
       rec.run.armed = true
       rec.run.activeSince = now
       rec.run.coldConfirmUntil = 0
       rec.run.phase = 'idle'
-
-      const trimmed = userInput.trim()
-      if (trimmed.startsWith(`/${state.settings.skill}`)) {
-        rec.run.handoffPending = true
-      }
 
       const pendingNotice = state.settings.inlineNotice ? rec.run.pendingInlineNotice : ''
       if (pendingNotice) {
@@ -173,7 +199,7 @@ export function processHookInput(input: HookInput, now = Date.now(), dataDir = r
     const prevSource = rec.snap.autoTtlSource
     const prevLastAt = rec.snap.lastAt
 
-    syncSessionTranscript(rec, true)
+    syncSessionTranscript(rec, true, state.settings.skill, now)
 
     if (prevLastAt > 0 && (rec.snap.autoTtlMs !== prevTtl || rec.snap.autoTtlSource !== prevSource)) {
       state.log = pushLog(state.log, {
@@ -190,13 +216,18 @@ export function processHookInput(input: HookInput, now = Date.now(), dataDir = r
   }
 
   if (event === 'Stop') {
-    syncSessionTranscript(rec, true)
+    syncSessionTranscript(rec, true, state.settings.skill, now)
 
     if (input.fullyIdle !== false) {
       rec.run.isWorking = false
       if (rec.run.handoffPending) {
         rec.run.handoffPending = false
+        rec.run.handoffRequestedAt = 0
+        rec.run.armed = false
         rec.run.phase = 'handed-off'
+        if (rec.snap.lastAt > 0) {
+          rec.run.handoffTriggeredFor = rec.snap.lastAt
+        }
         const canceled = input.terminationReason === 'USER_CANCELED'
         state.log = pushLog(state.log, {
           at: now,

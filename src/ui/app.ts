@@ -219,6 +219,7 @@ function structureKey(d: DashboardPayload, rec: SessionRecord | undefined): stri
     logTop: d.log[0]?.at ?? 0,
     hasRec: Boolean(rec && rec.snap.lastAt > 0),
     paused: rec?.run.paused ?? false,
+    phase: rec?.run.phase ?? 'idle',
     cold: rec ? !rec.run.isWorking && remainingMs(nowMs(), d.settings, rec.snap) <= 0 : false,
   })
 }
@@ -309,6 +310,12 @@ function buildBeforeNotesHtml(
       lines.push('Actions are paused for this session.')
     } else if (rec.run.isWorking) {
       lines.push('Agent is currently responding; timer starts after its reply.')
+    } else if (rec.run.phase === 'handed-off') {
+      lines.push(
+        left <= 0
+          ? `Handed off via /${escapeHtml(s.skill)} · ${rec.snap.family === 'gemini' ? `idle window elapsed ${fmtAgo(-left)}` : `cache expired ${fmtAgo(-left)}`}.`
+          : `Already handed off via /${escapeHtml(s.skill)}. Send a new message to arm the next stretch.`,
+      )
     } else if (left <= 0) {
       lines.push(
         rec.snap.family === 'gemini'

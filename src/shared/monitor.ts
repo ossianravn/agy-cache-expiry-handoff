@@ -21,6 +21,7 @@ import {
   readState,
   resolveDataDir,
   syncAllTranscripts,
+  updateState,
   writeState,
 } from './store.js'
 import type { SessionRecord } from './types.js'
@@ -32,6 +33,8 @@ export type MonitorOptions = {
   canSendAgentApi: boolean
   dataDir?: string
   now?: number
+  /** Optional transport override for tests (defaults to `agentapi send-message`). */
+  sendMessage?: (conversationId: string, prompt: string) => Promise<void>
 }
 
 function sessionLabel(rec: SessionRecord): string {
@@ -68,7 +71,7 @@ async function runAgentApiSendMessage(conversationId: string, prompt: string): P
 export async function runMonitorTick(opts: MonitorOptions): Promise<void> {
   const dataDir = opts.dataDir ?? resolveDataDir()
   const now = opts.now ?? Date.now()
-  const state = readState(dataDir)
+  let state = readState(dataDir)
   let dirty = syncAllTranscripts(state, now)
 
   if (opts.source === 'sidecar') {
@@ -84,9 +87,12 @@ export async function runMonitorTick(opts: MonitorOptions): Promise<void> {
     opts.source === 'server' && state.sidecarHeartbeatAt > 0 && now - state.sidecarHeartbeatAt < SIDECAR_ALIVE_MS
 
   if (!sidecarOwnsActions) {
-    const s = state.settings
+    const sessionIds = Object.keys(state.sessions)
 
-    for (const rec of Object.values(state.sessions)) {
+    for (const convId of sessionIds) {
+      const s = state.settings
+      const rec = state.sessions[convId]
+      if (!rec) continue
       const action = decide(now, s, rec.snap, rec.run)
       if (action.kind === 'none') continue
 
@@ -122,13 +128,22 @@ export async function runMonitorTick(opts: MonitorOptions): Promise<void> {
       }
 
       if (action.kind === 'handoff') {
-        rec.run.handoffTriggeredFor = rec.snap.lastAt
+        const triggerLastAt = rec.snap.lastAt
+        rec.run.handoffTriggeredFor = triggerLastAt
         rec.run.armed = false
         dirty = true
 
         const prompt = `/${s.skill}${s.skillArgs ? ` ${s.skillArgs}` : ''}`
 
         if (opts.canSendAgentApi) {
+          rec.run.phase = 'handed-off'
+          rec.run.handoffPending = true
+          rec.run.handoffRequestedAt = now
+          // Persist BEFORE invoking agentapi so PreInvocation sees handoffPending immediately
+          // and cannot race or re-arm while sendMessage is in flight.
+          writeState(state, dataDir)
+          dirty = false
+
           if (s.systemNotify) {
             sendSystemNotification(
               'Running handoff before cache expires',
@@ -136,25 +151,37 @@ export async function runMonitorTick(opts: MonitorOptions): Promise<void> {
             )
           }
           try {
-            await runAgentApiSendMessage(rec.conversationId, prompt)
-            rec.run.phase = 'handed-off'
-            rec.run.handoffPending = true
-            state.log = pushLog(state.log, {
-              at: now,
-              kind: 'handoff',
-              conversationId: rec.conversationId,
-              text: `Triggered /${s.skill} via sidecar (${fmtTokens(tokens)} tokens)`,
-            })
+            const send = opts.sendMessage ?? runAgentApiSendMessage
+            await send(rec.conversationId, prompt)
+            updateState(fresh => {
+              const freshRec = fresh.sessions[rec.conversationId]
+              if (freshRec && freshRec.run.handoffTriggeredFor < triggerLastAt) {
+                freshRec.run.handoffTriggeredFor = triggerLastAt
+              }
+              fresh.log = pushLog(fresh.log, {
+                at: now,
+                kind: 'handoff',
+                conversationId: rec.conversationId,
+                text: `Triggered /${s.skill} via sidecar (${fmtTokens(tokens)} tokens)`,
+              })
+            }, dataDir)
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err)
-            rec.run.phase = 'notified'
-            rec.run.handoffPending = false
-            state.log = pushLog(state.log, {
-              at: now,
-              kind: 'error',
-              conversationId: rec.conversationId,
-              text: `Auto /${s.skill} failed: ${msg.slice(0, 120)}`,
-            })
+            updateState(fresh => {
+              const freshRec = fresh.sessions[rec.conversationId]
+              if (freshRec) {
+                freshRec.run.phase = 'notified'
+                freshRec.run.handoffPending = false
+                freshRec.run.handoffRequestedAt = 0
+                freshRec.run.notifiedFor = triggerLastAt
+              }
+              fresh.log = pushLog(fresh.log, {
+                at: now,
+                kind: 'error',
+                conversationId: rec.conversationId,
+                text: `Auto /${s.skill} failed: ${msg.slice(0, 120)}`,
+              })
+            }, dataDir)
             if (s.systemNotify) {
               sendSystemNotification(
                 'Auto-handoff failed',
@@ -162,6 +189,9 @@ export async function runMonitorTick(opts: MonitorOptions): Promise<void> {
               )
             }
           }
+          // Refresh local view after the async send so we never clobber concurrent hook writes.
+          state = readState(dataDir)
+          continue
         } else {
           // MCP server without sidecar: notify user so they can trigger from the side pane or chat.
           rec.run.notifiedFor = rec.snap.lastAt

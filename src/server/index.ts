@@ -369,6 +369,7 @@ server.registerTool(
         })
       } else if (args.action === 'mark_handoff') {
         rec.run.handoffPending = true
+        rec.run.handoffRequestedAt = now
         rec.run.handoffTriggeredFor = rec.snap.lastAt
         rec.run.armed = false
         rec.run.phase = 'handed-off'
